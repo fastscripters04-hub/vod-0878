@@ -1,0 +1,100 @@
+name: VOD Downloader
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: 'Task ID (bot se auto-generated)'
+        required: true
+        type: string
+
+jobs:
+  vod:
+    name: VOD Download & Upload
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg curl mkvtoolnix
+          pip install --break-system-packages requests upstash-redis
+          echo "✅ Dependencies installed"
+          ffmpeg -version | head -n 1
+          curl --version | head -n 1
+
+      - name: Verify Redis Connection
+        env:
+          UPSTASH_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+        run: |
+          python3 -c "
+          import os, requests
+          url = os.environ['UPSTASH_URL']
+          token = os.environ['UPSTASH_TOKEN']
+          r = requests.get(f'{url}/ping', headers={'Authorization': f'Bearer {token}'})
+          print(f'Redis ping: {r.status_code} - {r.text}')
+          assert r.status_code == 200, 'Redis connection failed!'
+          print('✅ Redis connected')
+          "
+
+      - name: Verify GoFile Token
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+        run: |
+          python3 -c "
+          import os
+          token = os.environ.get('GOFILE_TOKEN', '').strip()
+          if not token:
+              print('⚠️  GOFILE_TOKEN not set — will use guest token')
+          else:
+              print(f'✅ GoFile token configured (length: {len(token)})')
+          "
+
+      - name: Show Disk Space Before
+        run: |
+          echo "=== Disk Space Before ==="
+          df -h /
+          echo "========================="
+
+      - name: Run VOD Downloader
+        env:
+          TASK_ID:        ${{ github.event.inputs.task_id }}
+          UPSTASH_URL:    ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_TOKEN:  ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          GOFILE_TOKEN:   ${{ secrets.GOFILE_TOKEN }}
+          TMP_DIR:        /tmp/vod_downloader
+          CHUNK_SIZE_GB:  "3.86"
+          MAX_RETRY:      "10"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          echo "🎬 Starting VOD Downloader..."
+          echo "Task ID: ${{ github.event.inputs.task_id }}"
+          echo "========================="
+          python3 vod.py
+          echo "========================="
+          echo "🎬 VOD Downloader Finished"
+
+      - name: Show Disk Space After
+        if: always()
+        run: |
+          echo "=== Disk Space After ==="
+          df -h /
+          echo "========================"
+
+      - name: Cleanup Temp Files
+        if: always()
+        run: |
+          echo "🧹 Cleaning up /tmp..."
+          rm -rf /tmp/vod_downloader /tmp/vod_* /tmp/task_*
+          echo "✅ Cleanup done"
+          
