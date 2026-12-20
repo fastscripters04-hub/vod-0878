@@ -1,21 +1,21 @@
-name: VOD Downloader
+name: VOD / TS Downloader
 
 on:
   workflow_dispatch:
     inputs:
       task_id:
-        description: 'Task ID (bot se auto-generated)'
+        description: 'Task ID (bot auto-generated, prefix: vod_ or fix_)'
         required: true
         type: string
 
 jobs:
-  vod:
-    name: VOD Download & Upload
+  run:
+    name: Download & Upload
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
     steps:
-      - name: Checkout Code
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Python 3.11
@@ -23,78 +23,62 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Dependencies
+      - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg curl mkvtoolnix
+          sudo apt-get install -y -qq ffmpeg curl mkvtoolnix aria2
           pip install --break-system-packages requests upstash-redis
-          echo "✅ Dependencies installed"
           ffmpeg -version | head -n 1
           curl --version | head -n 1
+          aria2c --version | head -n 1
 
-      - name: Verify Redis Connection
+      - name: Verify Redis
         env:
-          UPSTASH_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_URL:   ${{ secrets.UPSTASH_REDIS_REST_URL }}
           UPSTASH_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
         run: |
           python3 -c "
           import os, requests
-          url = os.environ['UPSTASH_URL']
-          token = os.environ['UPSTASH_TOKEN']
-          r = requests.get(f'{url}/ping', headers={'Authorization': f'Bearer {token}'})
-          print(f'Redis ping: {r.status_code} - {r.text}')
-          assert r.status_code == 200, 'Redis connection failed!'
-          print('✅ Redis connected')
+          r = requests.get(os.environ['UPSTASH_URL'] + '/ping', headers={'Authorization': 'Bearer ' + os.environ['UPSTASH_TOKEN']})
+          print('Redis ping:', r.status_code, r.text)
+          assert r.status_code == 200
           "
 
-      - name: Verify GoFile Token
-        env:
-          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
-        run: |
-          python3 -c "
-          import os
-          token = os.environ.get('GOFILE_TOKEN', '').strip()
-          if not token:
-              print('⚠️  GOFILE_TOKEN not set — will use guest token')
-          else:
-              print(f'✅ GoFile token configured (length: {len(token)})')
-          "
+      - name: Disk before
+        run: df -h /
 
-      - name: Show Disk Space Before
-        run: |
-          echo "=== Disk Space Before ==="
-          df -h /
-          echo "========================="
-
-      - name: Run VOD Downloader
+      - name: Run downloader
         env:
           TASK_ID:        ${{ github.event.inputs.task_id }}
           UPSTASH_URL:    ${{ secrets.UPSTASH_REDIS_REST_URL }}
           UPSTASH_TOKEN:  ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
           GOFILE_TOKEN:   ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_TOKEN_1: ${{ secrets.GOFILE_TOKEN_1 }}
+          GOFILE_TOKEN_2: ${{ secrets.GOFILE_TOKEN_2 }}
+          GOFILE_TOKEN_3: ${{ secrets.GOFILE_TOKEN_3 }}
+          GOFILE_TOKEN_4: ${{ secrets.GOFILE_TOKEN_4 }}
+          GOFILE_TOKEN_5: ${{ secrets.GOFILE_TOKEN_5 }}
+          GOFILE_TOKEN_6: ${{ secrets.GOFILE_TOKEN_6 }}
+          GOFILE_TOKEN_7: ${{ secrets.GOFILE_TOKEN_7 }}
           TMP_DIR:        /tmp/vod_downloader
           CHUNK_SIZE_GB:  "3.86"
           MAX_RETRY:      "10"
           PYTHONUNBUFFERED: "1"
         run: |
-          echo "🎬 Starting VOD Downloader..."
-          echo "Task ID: ${{ github.event.inputs.task_id }}"
-          echo "========================="
-          python3 vod.py
-          echo "========================="
-          echo "🎬 VOD Downloader Finished"
+          TASK="${{ github.event.inputs.task_id }}"
+          echo "🎬 Task: $TASK"
+          if [[ "$TASK" == fix_* ]]; then
+            echo "→ TS Fixer mode"
+            python3 tsfix.py
+          else
+            echo "→ VOD chunked mode"
+            python3 vod.py
+          fi
 
-      - name: Show Disk Space After
+      - name: Disk after
         if: always()
-        run: |
-          echo "=== Disk Space After ==="
-          df -h /
-          echo "========================"
+        run: df -h /
 
-      - name: Cleanup Temp Files
+      - name: Cleanup
         if: always()
-        run: |
-          echo "🧹 Cleaning up /tmp..."
-          rm -rf /tmp/vod_downloader /tmp/vod_* /tmp/task_*
-          echo "✅ Cleanup done"
-          
+        run: rm -rf /tmp/vod_downloader /tmp/tsfix_downloader
