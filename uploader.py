@@ -10,24 +10,32 @@ if not TASK_ID or not UPSTASH_URL:
 
 redis = Redis(url=UPSTASH_URL, token=UPSTASH_TOKEN)
 
-IDX_KEY = "upload:gofile_idx"
+# task-scoped: naya task hamesha token[0] se shuru
+IDX_KEY = f"upload:gofile_idx:{TASK_ID}"
 
 def _load_tokens():
-    toks = []
+    pairs = []
     legacy = (os.environ.get("GOFILE_TOKEN") or "").strip()
     if legacy:
-        toks.append(legacy)
+        pairs.append(("GOFILE_TOKEN", legacy))
     for i in range(1, 17):
         v = (os.environ.get(f"GOFILE_TOKEN_{i}") or "").strip()
         if v:
-            toks.append(v)
+            pairs.append((f"GOFILE_TOKEN_{i}", v))
     seen, out = set(), []
-    for t in toks:
+    for label, t in pairs:
         if t not in seen:
-            seen.add(t); out.append(t)
+            seen.add(t)
+            out.append((label, t))
     return out
 
-GOFILE_TOKENS = _load_tokens()
+TOKEN_PAIRS   = _load_tokens()
+GOFILE_TOKENS = [t for _, t in TOKEN_PAIRS]
+TOKEN_LABELS  = [l for l, _ in TOKEN_PAIRS]
+
+print(f"[uploader] tokens loaded: {len(GOFILE_TOKENS)} -> {TOKEN_LABELS}", flush=True)
+if len(GOFILE_TOKENS) <= 1:
+    print("[uploader] WARN: sirf 1 token mila — rotation nahi hoga. GOFILE_TOKEN_1..7 secrets/env check karo.", flush=True)
 
 def load_idx() -> int:
     try:
@@ -70,10 +78,17 @@ def _upload_one(path: str, token: str, timeout: int = 3600) -> str:
         raise RuntimeError(f"gofile no url: {j}")
     return url
 
-def upload_round_robin(path: str, status_cb=None) -> str:
+def upload_round_robin(path: str, status_cb=None, start_at=None) -> str:
+    """
+    start_at=None -> Redis saved index se continue (cycle chalta rehta hai).
+    start_at=0    -> pehle token se shuru (per-link reset ke liye).
+    Success par next token index save.
+    """
     tokens = list(GOFILE_TOKENS) or [_guest_token()]
+    labels = TOKEN_LABELS if GOFILE_TOKENS else ["guest"]
     n = len(tokens)
-    start = load_idx() % n
+
+    start = (start_at % n) if start_at is not None else (load_idx() % n)
     errors = []
 
     stop_hb = threading.Event()
@@ -92,21 +107,22 @@ def upload_round_robin(path: str, status_cb=None) -> str:
         for step in range(n):
             idx = (start + step) % n
             tok = tokens[idx]
+            label = labels[idx] if idx < len(labels) else f"token[{idx}]"
             try:
                 url = _upload_one(path, tok)
                 save_idx((idx + 1) % n)
-                print(f"[UPLOAD] token[{idx}] ok -> {url}", flush=True)
+                print(f"[UPLOAD] {label} (idx={idx}) ok -> {url}", flush=True)
                 return url
             except Exception as e:
-                errors.append(f"token[{idx}]: {e}")
-                print(f"[UPLOAD] token[{idx}] fail: {e}", flush=True)
+                errors.append(f"{label}: {e}")
+                print(f"[UPLOAD] {label} (idx={idx}) fail: {e}", flush=True)
     finally:
         stop_hb.set()
         t.join(timeout=15)
 
-    # sab tokens fail -> guest fallback
     try:
         url = _upload_one(path, _guest_token())
+        save_idx((start + 1) % n)
         print(f"[UPLOAD] guest fallback ok -> {url}", flush=True)
         return url
     except Exception as e:
