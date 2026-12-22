@@ -3,15 +3,14 @@ import os, sys, json, time, shutil, subprocess, requests, uuid, re, threading
 from upstash_redis import Redis
 from uploader import upload_round_robin, GOFILE_TOKENS, TOKEN_LABELS
 
-TMP_DIR            = os.environ.get("TMP_DIR", "/tmp/vod_downloader")
-CHUNK_SIZE_GB      = float(os.environ.get("CHUNK_SIZE_GB", "3.86"))
-MAX_RETRY          = int(os.environ.get("MAX_RETRY", "10"))
-RESET_PER_LINK     = os.environ.get("VOD_RESET_PER_LINK", "1").strip().lower() in ("1", "true", "yes")
-TS_PACKET          = 188
+TMP_DIR       = os.environ.get("TMP_DIR", "/tmp/vod_downloader")
+CHUNK_SIZE_GB = float(os.environ.get("CHUNK_SIZE_GB", "3.86"))
+MAX_RETRY     = int(os.environ.get("MAX_RETRY", "10"))
+TS_PACKET     = 188
 
-TASK_ID            = os.environ.get("TASK_ID")
-UPSTASH_URL        = os.environ.get("UPSTASH_URL")
-UPSTASH_TOKEN      = os.environ.get("UPSTASH_TOKEN")
+TASK_ID       = os.environ.get("TASK_ID")
+UPSTASH_URL   = os.environ.get("UPSTASH_URL")
+UPSTASH_TOKEN = os.environ.get("UPSTASH_TOKEN")
 if not TASK_ID or not UPSTASH_URL:
     sys.exit(1)
 
@@ -66,7 +65,7 @@ def size_of(url, headers):
         log("SIZE", f"fail: {e}")
     return 0
 
-# ---------- Range slice ----------
+# ---------- Range slice (download system — untouched) ----------
 def curl_range(url, headers, start, end, path, hdr_file):
     if os.path.exists(hdr_file): os.remove(hdr_file)
     cmd = ["curl", "-L", "-sS", "-f", "--connect-timeout", "30",
@@ -101,8 +100,7 @@ def fetch_slice(url, headers, start, end, temp_path):
     while attempt <= MAX_RETRY:
         check_stop()
         existing = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
-        if existing == expected:
-            return True
+        if existing == expected: return True
         if existing > expected:
             with open(temp_path, "r+b") as f: f.truncate(expected)
             existing = expected
@@ -123,12 +121,10 @@ def fetch_slice(url, headers, start, end, temp_path):
             os.remove(temp_path); return False
 
         got = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
-        if got == expected:
-            return True
+        if got == expected: return True
         if got == existing:
             attempt += 1; time.sleep(2)
-        else:
-            attempt = 1
+        else: attempt = 1
     return False
 
 def download_chunk(url, headers, chunk_start, chunk_end, part_path, link_idx, total_links, chunk_idx, total_chunks):
@@ -138,10 +134,8 @@ def download_chunk(url, headers, chunk_start, chunk_end, part_path, link_idx, to
     current_remote = chunk_start + local_existing
     total_chunk_size = chunk_end - chunk_start + 1
 
-    if local_existing >= total_chunk_size:
-        return True
-    log("START", f"Chunk {chunk_idx}/{total_chunks} | Target: {fmt_size(total_chunk_size)} | "
-                 f"range={chunk_start}-{chunk_end}")
+    if local_existing >= total_chunk_size: return True
+    log("START", f"Chunk {chunk_idx}/{total_chunks} | Target: {fmt_size(total_chunk_size)}")
 
     start_time = time.time()
     base_bytes = local_existing
@@ -158,8 +152,7 @@ def download_chunk(url, headers, chunk_start, chunk_end, part_path, link_idx, to
                 log("ERR", f"Slice failed at {current_remote}. Aborting chunk.")
                 return False
 
-            with open(temp_slice, "rb") as fs:
-                data = fs.read()
+            with open(temp_slice, "rb") as fs: data = fs.read()
             os.remove(temp_slice)
 
             if len(data) == 0 or data == b'\x00' * len(data):
@@ -168,8 +161,7 @@ def download_chunk(url, headers, chunk_start, chunk_end, part_path, link_idx, to
                 if zero_retries > ZERO_RETRY_MAX:
                     log("ERR", "Too many zero slices; aborting chunk.")
                     return False
-                time.sleep(2)
-                continue
+                time.sleep(2); continue
             zero_retries = 0
 
             fout.write(data)
@@ -190,7 +182,6 @@ def download_chunk(url, headers, chunk_start, chunk_end, part_path, link_idx, to
 
 # ---------- Validation ----------
 def validate_output(path):
-    """ffprobe se check: video stream + valid duration."""
     try:
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-print_format", "json",
@@ -201,131 +192,86 @@ def validate_output(path):
             return False, f"ffprobe rc={r.returncode}"
         j = json.loads(r.stdout or "{}")
         streams = j.get("streams", []) or []
-        has_video = any(s.get("codec_type") == "video" for s in streams)
-        has_audio = any(s.get("codec_type") == "audio" for s in streams)
-        dur = 0.0
-        try:
-            dur = float(j.get("format", {}).get("duration", 0) or 0)
-        except Exception:
-            dur = 0.0
-        if not has_video:
-            return False, "no video stream"
-        if dur <= 0:
-            return False, "duration 0"
-        return True, f"video={has_video} audio={has_audio} dur={dur:.2f}s"
+        has_v = any(s.get("codec_type") == "video" for s in streams)
+        has_a = any(s.get("codec_type") == "audio" for s in streams)
+        try: dur = float(j.get("format", {}).get("duration", 0) or 0)
+        except Exception: dur = 0.0
+        if not has_v: return False, "no video"
+        if dur <= 0: return False, "dur=0"
+        return True, f"v={has_v} a={has_a} dur={dur:.2f}s"
     except Exception as e:
-        return False, f"probe error: {e}"
+        return False, f"probe err: {e}"
 
-# ---------- Remux TS -> MKV ----------
+# ---------- Remux ----------
 def remux_ts_to_mkv(ts_path, mkv_path):
-    """
-    Zero-loss pehle (copy), re-encode sirf last resort.
-    Har attempt ke baad ffprobe validation — corrupt file upload nahi hogi.
-    """
     rand_id = str(uuid.uuid4())[:8]
 
     def try_accept(tag):
         if not os.path.exists(mkv_path):
-            log(tag, "❌ output missing"); return False
+            log(tag, "❌ missing"); return False
         sz = os.path.getsize(mkv_path)
         if sz < 1_000_000:
             log(tag, f"❌ too small ({fmt_size(sz)})"); return False
         ok, info = validate_output(mkv_path)
         if not ok:
             log(tag, f"❌ invalid: {info}"); return False
-        log(tag, f"✅ validated: {info}")
-        return True
+        log(tag, f"✅ validated: {info}"); return True
 
-    # Attempt 1: mkvmerge (zero loss, timestamps preserved, no re-encode)
-    log("MKVMERGE", "Attempt 1: MKVMerge (Zero Loss copy)...")
+    log("MKVMERGE", "Attempt 1: MKVMerge (zero-loss)...")
     if os.path.exists(mkv_path): os.remove(mkv_path)
     res = subprocess.run(["mkvmerge", "-o", mkv_path, ts_path], capture_output=True, text=True)
-    if res.returncode in (0, 1) and try_accept("MKVMERGE"):
-        return True
+    if res.returncode in (0, 1) and try_accept("MKVMERGE"): return True
     if res.returncode not in (0, 1):
         log("MKVMERGE", f"❌ rc={res.returncode}: {res.stderr[:150]}")
 
-    # Attempt 2: ffmpeg clean copy (no igndts! genpts only — sync preserved)
-    log("FFMPEG", "Attempt 2: FFmpeg MKV (clean copy, no igndts)...")
+    log("FFMPEG", "Attempt 2: FFmpeg MKV clean copy...")
     if os.path.exists(mkv_path): os.remove(mkv_path)
-    cmd_ff = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-fflags", "+genpts",
-        "-i", ts_path,
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-c", "copy",
-        "-max_muxing_queue_size", "9999",
-        "-map_metadata", "-1",
-        "-metadata", f"title=VOD_{rand_id}",
-        mkv_path
-    ]
-    res = subprocess.run(cmd_ff, capture_output=True, text=True)
-    if res.returncode == 0 and try_accept("FFMPEG"):
-        return True
+    res = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                          "-fflags", "+genpts", "-i", ts_path,
+                          "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                          "-max_muxing_queue_size", "9999",
+                          "-map_metadata", "-1", "-metadata", f"title=VOD_{rand_id}", mkv_path],
+                         capture_output=True, text=True)
+    if res.returncode == 0 and try_accept("FFMPEG"): return True
     if res.returncode != 0:
         log("FFMPEG", f"❌ rc={res.returncode}: {res.stderr[:150]}")
 
-    # Attempt 3: ffmpeg tolerant copy (discard corrupt packets, still no re-encode)
-    log("FFMPEG", "Attempt 3: FFmpeg MKV (tolerant copy, discardcorrupt)...")
+    log("FFMPEG", "Attempt 3: tolerant copy (discardcorrupt)...")
     if os.path.exists(mkv_path): os.remove(mkv_path)
-    cmd_ff2 = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-err_detect", "ignore_err",
-        "-fflags", "+genpts+discardcorrupt",
-        "-i", ts_path,
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-c", "copy",
-        "-max_muxing_queue_size", "9999",
-        "-map_metadata", "-1",
-        "-metadata", f"title=VOD_{rand_id}",
-        mkv_path
-    ]
-    res = subprocess.run(cmd_ff2, capture_output=True, text=True)
-    if res.returncode == 0 and try_accept("FFMPEG"):
-        return True
+    res = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                          "-err_detect", "ignore_err", "-fflags", "+genpts+discardcorrupt",
+                          "-i", ts_path, "-map", "0:v:0", "-map", "0:a:0?",
+                          "-c", "copy", "-max_muxing_queue_size", "9999",
+                          "-map_metadata", "-1", "-metadata", f"title=VOD_{rand_id}", mkv_path],
+                         capture_output=True, text=True)
+    if res.returncode == 0 and try_accept("FFMPEG"): return True
     if res.returncode != 0:
         log("FFMPEG", f"❌ rc={res.returncode}: {res.stderr[:150]}")
 
-    # Attempt 4: audio fix (video copy untouched; audio re-encode only if broken)
-    log("FFMPEG", "Attempt 4: FFmpeg video copy + audio fix (AAC 192k)...")
+    log("FFMPEG", "Attempt 4: audio fix (video copy)...")
     if os.path.exists(mkv_path): os.remove(mkv_path)
-    cmd_audio = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-err_detect", "ignore_err", "-fflags", "+genpts",
-        "-i", ts_path,
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
-        "-max_muxing_queue_size", "9999",
-        "-ignore_unknown",
-        "-map_metadata", "-1",
-        "-metadata", f"title=VOD_{rand_id}",
-        mkv_path
-    ]
-    res = subprocess.run(cmd_audio, capture_output=True, text=True)
-    if res.returncode == 0 and try_accept("FFMPEG"):
-        return True
+    res = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                          "-err_detect", "ignore_err", "-fflags", "+genpts",
+                          "-i", ts_path, "-map", "0:v:0", "-map", "0:a:0?",
+                          "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                          "-max_muxing_queue_size", "9999", "-ignore_unknown",
+                          "-map_metadata", "-1", "-metadata", f"title=VOD_{rand_id}", mkv_path],
+                         capture_output=True, text=True)
+    if res.returncode == 0 and try_accept("FFMPEG"): return True
     if res.returncode != 0:
         log("FFMPEG", f"❌ rc={res.returncode}: {res.stderr[:150]}")
 
-    # Attempt 5: full re-encode (last resort only)
     log("FFMPEG", "Attempt 5: full re-encode ultrafast (last resort)...")
     if os.path.exists(mkv_path): os.remove(mkv_path)
-    cmd_enc = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-err_detect", "ignore_err", "-fflags", "+genpts+discardcorrupt",
-        "-i", ts_path,
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-        "-c:a", "aac", "-b:a", "192k", "-ac", "2",
-        "-max_muxing_queue_size", "9999",
-        "-map_metadata", "-1",
-        "-metadata", f"title=VOD_{rand_id}",
-        mkv_path
-    ]
-    res = subprocess.run(cmd_enc, capture_output=True, text=True)
-    if res.returncode == 0 and try_accept("FFMPEG"):
-        return True
+    res = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                          "-err_detect", "ignore_err", "-fflags", "+genpts+discardcorrupt",
+                          "-i", ts_path, "-map", "0:v:0", "-map", "0:a:0?",
+                          "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                          "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+                          "-max_muxing_queue_size", "9999",
+                          "-map_metadata", "-1", "-metadata", f"title=VOD_{rand_id}", mkv_path],
+                         capture_output=True, text=True)
+    if res.returncode == 0 and try_accept("FFMPEG"): return True
 
     log("FFMPEG", f"❌ all attempts failed: {res.stderr[:200]}")
     if os.path.exists(mkv_path): os.remove(mkv_path)
@@ -341,13 +287,13 @@ def main():
     links_data = json.loads(raw_data)
     total_links = len(links_data)
 
-    log("INFO", f"Tokens loaded: {len(GOFILE_TOKENS)} -> {TOKEN_LABELS}")
-    log("INFO", f"Per-link reset: {RESET_PER_LINK} | Chunk size: {CHUNK_SIZE_GB} GB")
+    log("INFO", f"Tokens: {len(GOFILE_TOKENS)} -> {TOKEN_LABELS}")
+    log("INFO", f"Chunk size: {CHUNK_SIZE_GB} GB")
 
     all_results = {}
     update_status("init", "Starting...", 0, total_links)
 
-    # 188-byte alignment so har chunk TS packet boundary par shuru ho
+    # 188-byte TS alignment — har chunk packet boundary par start ho
     cb = max(TS_PACKET, (int(CHUNK_SIZE_GB * 1024**3) // TS_PACKET) * TS_PACKET)
     log("INFO", f"Aligned chunk bytes: {cb} ({fmt_size(cb)})")
 
@@ -358,7 +304,6 @@ def main():
         base    = safe_name(orig, f"link_{link_idx}")
 
         all_results[str(link_idx)] = []
-        first_upload_done = False
 
         check_stop()
         total_size = size_of(url, headers)
@@ -372,7 +317,7 @@ def main():
         for i in range(n_chunks):
             check_stop()
             start = i * cb
-            end = min((i + 1) * cb - 1, total_size - 1)
+            end   = min((i + 1) * cb - 1, total_size - 1)
 
             ts_path  = os.path.join(TMP_DIR, f"{base}_part{i+1:03d}.ts")
             mkv_path = os.path.join(TMP_DIR, f"{base}_part{i+1:03d}.mkv")
@@ -396,18 +341,15 @@ def main():
             update_status("uploading", f"Uploading chunk {i+1}/{n_chunks}",
                           link_idx, total_links, i + 1, n_chunks)
             try:
-                start_at = 0 if (RESET_PER_LINK and not first_upload_done) else None
                 link = upload_round_robin(
                     upload_path,
                     status_cb=lambda m: update_status(
                         "uploading", m, link_idx, total_links, i + 1, n_chunks
                     ),
-                    start_at=start_at,
                 )
                 log("SUCCESS", f"Chunk {i+1} -> {link}")
                 all_results[str(link_idx)].append(link)
                 redis.set(f"vod:{TASK_ID}:results", json.dumps(all_results))
-                first_upload_done = True
                 if os.path.exists(upload_path):
                     os.remove(upload_path)
                 log("CLEAN", "Uploaded file deleted.")
